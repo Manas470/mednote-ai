@@ -1,0 +1,140 @@
+version: "3.9"
+
+# ─────────────────────────────────────────────────────────────────────────────
+# MedNoteAI — Full production stack
+#   api        → FastAPI (port 8000)
+#   worker     → Celery worker (transcription + AI pipeline)
+#   beat       → Celery beat (scheduled jobs: file cleanup)
+#   flower     → Celery monitoring UI (port 5555)
+#   postgres   → PostgreSQL 16
+#   redis      → Redis 7 (broker + result backend)
+#   nginx      → Reverse proxy (port 80/443)
+# ─────────────────────────────────────────────────────────────────────────────
+
+x-common-env: &common-env
+  ENV: ${ENV:-production}
+  DATABASE_URL: postgresql+asyncpg://mednote:${POSTGRES_PASSWORD:-mednote}@postgres:5432/mednote
+  REDIS_URL: redis://redis:6379/0
+  CELERY_BROKER_URL: redis://redis:6379/0
+  CELERY_RESULT_BACKEND: redis://redis:6379/1
+  ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+  SECRET_KEY: ${SECRET_KEY:-change-me}
+  WHISPER_MODEL: ${WHISPER_MODEL:-base}
+  SENTRY_DSN: ${SENTRY_DSN:-}
+
+services:
+
+  # ── API ────────────────────────────────────────────────────────────────────
+  api:
+    build: .
+    image: mednote-api:latest
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --workers 4
+    ports:
+      - "8000:8000"
+    environment:
+      <<: *common-env
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    volumes:
+      - audio_uploads:/tmp/mednote_uploads
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 40s
+
+  # ── Celery Worker ──────────────────────────────────────────────────────────
+  worker:
+    build: .
+    image: mednote-api:latest
+    command: >
+      celery -A tasks.celery_app worker
+      --loglevel=info
+      --concurrency=2
+      --queues=celery
+    environment:
+      <<: *common-env
+    depends_on:
+      - redis
+      - postgres
+    volumes:
+      - audio_uploads:/tmp/mednote_uploads
+    restart: unless-stopped
+
+  # ── Celery Beat (scheduler) ────────────────────────────────────────────────
+  beat:
+    build: .
+    image: mednote-api:latest
+    command: celery -A tasks.celery_app beat --loglevel=info
+    environment:
+      <<: *common-env
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # ── Flower (Celery monitoring) ─────────────────────────────────────────────
+  flower:
+    build: .
+    image: mednote-api:latest
+    command: celery -A tasks.celery_app flower --port=5555
+    ports:
+      - "5555:5555"
+    environment:
+      <<: *common-env
+    depends_on:
+      - redis
+    restart: unless-stopped
+
+  # ── PostgreSQL ─────────────────────────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: mednote
+      POSTGRES_USER: mednote
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-mednote}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U mednote -d mednote"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Redis ──────────────────────────────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-}
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  # ── Nginx (reverse proxy) ──────────────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    ports:
+      - "80:80"
+    volumes:
+      - ./nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - api
+    restart: unless-stopped
+
+volumes:
+  postgres_data:
+  redis_data:
+  audio_uploads:
